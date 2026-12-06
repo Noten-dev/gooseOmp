@@ -1,0 +1,10 @@
+{
+  "name": "omp-goose",
+  "version": "1.0.0",
+  "description": "An animated goose companion for the omp terminal and Linux/X11 desktop",
+  "type": "module",
+  "files": ["goose.js", "desktop-goose.py"],
+  "omp": {
+    "extensions": ["./goose.js"]
+  }
+}
