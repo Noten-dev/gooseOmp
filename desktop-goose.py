@@ -1165,4 +1165,5 @@ if __name__ == "__main__":
     if not Gtk.init_check()[0]:
         raise SystemExit("Не удалось открыть сеанс X11.")
     Goose()
+    print("ready", flush=True)
     Gtk.main()

@@ -279,7 +279,9 @@ function runGoose(ctx) {
         return lines;
       },
       handleInput(data) {
-        if (data === "\x1b" || data === "q" || data === "\x03") done(undefined);
+        // Fullscreen views receive raw input, including Kitty's CSI-u key encoding.
+        if (data === "\x1b" || data === "q" || data === "\x03" ||
+          /^\x1b\[(?:(?:27|113)(?:;1(?::[12])?)?|99;5(?::[12])?)u$/.test(data)) done(undefined);
       },
       dispose() {
         ctx.clearTimer(timer);
@@ -344,7 +346,7 @@ export default function goose(pi) {
   let ticker;
   /** @type {(() => void) | undefined} */
   let repaint;
-  /** @type {import('node:child_process').ChildProcessByStdio<import('node:stream').Writable, null, import('node:stream').Readable> | undefined} */
+  /** @type {import('node:child_process').ChildProcessWithoutNullStreams | undefined} */
   let desktop;
   const settings = { ...DEFAULT_SETTINGS };
   /** @type {{ kind: Reaction, at: number } | undefined} */
@@ -445,17 +447,25 @@ export default function goose(pi) {
       mount(ctx);
       return;
     }
-    if (process.platform !== "linux" || !process.env.DISPLAY || process.env.WAYLAND_DISPLAY ||
-      process.env.XDG_SESSION_TYPE === "wayland") {
+    const sessionType = process.env.XDG_SESSION_TYPE;
+    if (process.platform !== "linux" || !process.env.DISPLAY || sessionType === "wayland" ||
+      (sessionType !== "x11" && process.env.WAYLAND_DISPLAY)) {
       ctx.ui.notify("Питомец на рабочем столе требует Linux/X11. В терминале: /goose run.", "warning");
       return;
     }
 
     const child = spawn("python3", [fileURLToPath(new URL("./desktop-goose.py", import.meta.url))], {
       env: { ...process.env, GDK_BACKEND: "x11" },
-      stdio: ["pipe", "ignore", "pipe"],
+      stdio: "pipe",
     });
     desktop = child;
+    let ready = false;
+    // The helper writes to stdout only after GTK has opened the window.
+    child.stdout.once("data", () => {
+      if (desktop !== child) return;
+      ready = true;
+      ctx.ui.setWidget(WIDGET, undefined);
+    });
     let detail = "";
     child.stderr.setEncoding("utf8").on("data", data => {
       detail = (detail + data).slice(-600);
@@ -464,13 +474,15 @@ export default function goose(pi) {
     child.stdin.on("error", error => {
       if (error.code !== "EPIPE") detail = error.message;
     });
-    child.once("close", code => {
+    child.once("close", (code, signal) => {
       if (desktop !== child) return;
       desktop = undefined;
-      if (code !== 0) ctx.ui.notify(`Питомец на рабочем столе: ${detail.trim() || `код выхода ${code}`}`, "warning");
-      mount(ctx);
+      if (!ready || code !== 0) {
+        const reason = detail.trim() || (signal ? `сигнал ${signal}` : code ? `код выхода ${code}` : "окно не открылось");
+        ctx.ui.notify(`Питомец на рабочем столе: ${reason}`, "warning");
+      }
+      if (ready) mount(ctx);
     });
-    ctx.ui.setWidget(WIDGET, undefined);
     if (settings.quiet) sendDesktop("quiet on");
     if (settings.home !== "off") sendDesktop(`home ${settings.home}`);
     if (settings.sound) sendDesktop("sound on");
