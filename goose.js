@@ -458,7 +458,9 @@ export default function goose(pi) {
       return;
     }
     const { DISPLAY, WAYLAND_DISPLAY, XDG_SESSION_TYPE } = process.env;
-    const wayland = Boolean(WAYLAND_DISPLAY) || XDG_SESSION_TYPE === "wayland";
+    // An X11 session can inherit WAYLAND_DISPLAY from the desktop or shell.
+    const wayland = XDG_SESSION_TYPE !== "x11" &&
+      (Boolean(WAYLAND_DISPLAY) || XDG_SESSION_TYPE === "wayland");
     if (process.platform !== "linux" || (!wayland && !DISPLAY)) {
       ctx.ui.notify("Питомцу на рабочем столе нужен сеанс Linux с X11 или Wayland. В терминале: /goose run.", "warning");
       return;

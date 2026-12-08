@@ -57,6 +57,8 @@ omp -e ./goose.js
 sudo apt install python3 gir1.2-gtk-3.0 python3-gi-cairo
 ```
 
+В сеансе `XDG_SESSION_TYPE=x11` настольный гусь использует `DISPLAY`, даже если в окружении задан `WAYLAND_DISPLAY`.
+
 Для Wayland дополнительно установите GTK Layer Shell:
 
 ```sh
