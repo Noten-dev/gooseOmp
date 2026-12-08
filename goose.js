@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 /** @typedef {import('@oh-my-pi/pi-coding-agent').ExtensionContext} Context */
@@ -10,6 +11,7 @@ const WIDGET = "omp-goose";
 const TICK_MS = 80;
 const TOOL_GLIMPSE_MS = 320;
 const LONG_TASK_MS = 15_000;
+const DESKTOP_START_MS = 10_000;
 const HOME_CORNERS = new Set(["top-left", "top-right", "bottom-left", "bottom-right", "off"]);
 const CONFIG_HOME = process.env.XDG_CONFIG_HOME;
 const SETTINGS_DIR = join(CONFIG_HOME && isAbsolute(CONFIG_HOME) ? CONFIG_HOME : join(homedir(), ".config"), "omp-goose");
@@ -346,7 +348,7 @@ export default function goose(pi) {
   let ticker;
   /** @type {(() => void) | undefined} */
   let repaint;
-  /** @type {import('node:child_process').ChildProcessWithoutNullStreams | undefined} */
+  /** @type {{child: import('node:child_process').ChildProcessWithoutNullStreams, ready: boolean} | undefined} */
   let desktop;
   const settings = { ...DEFAULT_SETTINGS };
   /** @type {{ kind: Reaction, at: number } | undefined} */
@@ -359,7 +361,7 @@ export default function goose(pi) {
 
   /** @param {Scene | Reaction | 'feed' | 'done' | 'done long' | `sound ${'on' | 'off'}` | `quiet ${'on' | 'off'}` | `home ${string}`} command */
   function sendDesktop(command) {
-    desktop?.stdin.write(`${command}\n`);
+    desktop?.child.stdin.write(`${command}\n`);
   }
 
   /** @param {Context} ctx */
@@ -435,9 +437,10 @@ export default function goose(pi) {
   }
 
   function stopDesktop() {
-    const child = desktop;
+    const active = desktop;
     desktop = undefined;
-    child?.stdin.end();
+    if (active?.ready) active.child.stdin.end();
+    else active?.child.kill();
   }
 
   /** @param {Context} ctx */
@@ -447,26 +450,31 @@ export default function goose(pi) {
       mount(ctx);
       return;
     }
-    const sessionType = process.env.XDG_SESSION_TYPE;
-    if (process.platform !== "linux" || !process.env.DISPLAY || sessionType === "wayland" ||
-      (sessionType !== "x11" && process.env.WAYLAND_DISPLAY)) {
-      ctx.ui.notify("Питомец на рабочем столе требует Linux/X11. В терминале: /goose run.", "warning");
+    const { DISPLAY, WAYLAND_DISPLAY, XDG_SESSION_TYPE } = process.env;
+    const wayland = Boolean(WAYLAND_DISPLAY) || XDG_SESSION_TYPE === "wayland";
+    if (process.platform !== "linux" || (!wayland && !DISPLAY)) {
+      ctx.ui.notify("Питомцу на рабочем столе нужен сеанс Linux с X11 или Wayland. В терминале: /goose run.", "warning");
       return;
     }
 
     const child = spawn("python3", [fileURLToPath(new URL("./desktop-goose.py", import.meta.url))], {
-      env: { ...process.env, GDK_BACKEND: "x11" },
+      env: { ...process.env, GDK_BACKEND: wayland ? "wayland" : "x11" },
       stdio: "pipe",
     });
-    desktop = child;
-    let ready = false;
+    const active = desktop = { child, ready: false };
+    let detail = "";
+    let timedOut = false;
+    const startTimer = setTimeout(() => {
+      timedOut = true;
+      child.kill();
+    }, DESKTOP_START_MS);
     // The helper writes to stdout only after GTK has opened the window.
-    child.stdout.once("data", () => {
-      if (desktop !== child) return;
-      ready = true;
+    createInterface({ input: child.stdout }).on("line", line => {
+      if (line !== "ready" || timedOut || active.ready || desktop !== active) return;
+      clearTimeout(startTimer);
+      active.ready = true;
       ctx.ui.setWidget(WIDGET, undefined);
     });
-    let detail = "";
     child.stderr.setEncoding("utf8").on("data", data => {
       detail = (detail + data).slice(-600);
     });
@@ -475,13 +483,15 @@ export default function goose(pi) {
       if (error.code !== "EPIPE") detail = error.message;
     });
     child.once("close", (code, signal) => {
-      if (desktop !== child) return;
+      clearTimeout(startTimer);
+      if (desktop !== active) return;
       desktop = undefined;
-      if (!ready || code !== 0) {
-        const reason = detail.trim() || (signal ? `сигнал ${signal}` : code ? `код выхода ${code}` : "окно не открылось");
+      if (!active.ready || code !== 0) {
+        const reason = timedOut ? "окно не открылось за 10 секунд" :
+          detail.trim() || (signal ? `сигнал ${signal}` : code ? `код выхода ${code}` : "окно не открылось");
         ctx.ui.notify(`Питомец на рабочем столе: ${reason}`, "warning");
       }
-      if (ready) mount(ctx);
+      if (active.ready) mount(ctx);
     });
     if (settings.quiet) sendDesktop("quiet on");
     if (settings.home !== "off") sendDesktop(`home ${settings.home}`);

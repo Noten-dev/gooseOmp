@@ -189,14 +189,15 @@ class Curiosity:
         self.angle = 0
         self.next_sample = 0
 
-    def update(self, now, active, pointer, x, y, heading):
+    def update(self, now, active, pointer_position, x, y, heading):
         if not active:
             self.anchor = self.dwell_at = None
             return 0, 0
 
         if now >= self.next_sample:
             self.next_sample = now + 0.10
-            _, px, py = pointer.get_position()
+            position = pointer_position()
+            px, py = position if position is not None else (x, y)
             dx, dy = px - x, py - y
             if not 16 ** 2 <= dx * dx + dy * dy <= 104 ** 2:
                 self.anchor = self.dwell_at = None
@@ -428,38 +429,56 @@ def draw_goose(cr, shadow, pose):
         draw_prop(cr, dx, pose.prop)
 
 
-def overlay_window(title, width, height):
-    window = Gtk.Window(title=title, decorated=False, resizable=False)
+def overlay_window(title, width, height, layer_shell=None, monitor=None):
+    window = Gtk.Window(title=title, decorated=False, resizable=layer_shell is not None)
     window.set_size_request(width, height)
     window.set_app_paintable(True)
-    window.set_keep_above(True)
-    window.set_skip_taskbar_hint(True)
-    window.set_skip_pager_hint(True)
     window.set_accept_focus(False)
     window.set_focus_on_map(False)
-    window.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
+    if layer_shell is None:
+        window.set_keep_above(True)
+        window.set_skip_taskbar_hint(True)
+        window.set_skip_pager_hint(True)
+        window.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
+    else:
+        layer_shell.init_for_window(window)
+        layer_shell.set_namespace(window, "omp-goose")
+        layer_shell.set_monitor(window, monitor)
+        layer_shell.set_layer(window, layer_shell.Layer.TOP)
+        layer_shell.set_keyboard_mode(window, layer_shell.KeyboardMode.NONE)
+        # Stretch to the work area and leave the compositor's reserved space alone.
+        for edge in (layer_shell.Edge.TOP, layer_shell.Edge.BOTTOM, layer_shell.Edge.LEFT, layer_shell.Edge.RIGHT):
+            layer_shell.set_anchor(window, edge, True)
     visual = window.get_screen().get_rgba_visual()
     if visual:
         window.set_visual(visual)
     return window
 
 
+def mat_sprite():
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, MAT_WIDTH, MAT_HEIGHT)
+    cr = cairo.Context(surface)
+    cr.rectangle(3, 1, MAT_WIDTH - 6, MAT_HEIGHT - 2)
+    cr.set_source_rgb(0.25, 0.33, 0.32)
+    cr.fill()
+    cr.rectangle(4, 2, MAT_WIDTH - 8, MAT_HEIGHT - 4)
+    cr.set_source_rgb(0.39, 0.54, 0.45)
+    cr.fill()
+    for y in range(3, MAT_HEIGHT - 2, 3):
+        cr.rectangle(0, y, MAT_WIDTH, 1)
+    cr.set_source_rgb(0.66, 0.66, 0.47)
+    cr.fill()
+    return surface
+
+
+def mat_position(x, y):
+    return round(x + ANCHOR_X - MAT_WIDTH / 2), round(y + ANCHOR_Y + 2 - MAT_HEIGHT / 2)
+
+
 class HomeMat:
     def __init__(self, shaped):
         self.window = overlay_window("OMP Goose Mat", MAT_WIDTH, MAT_HEIGHT)
-
-        self.surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, MAT_WIDTH, MAT_HEIGHT)
-        cr = cairo.Context(self.surface)
-        cr.rectangle(3, 1, MAT_WIDTH - 6, MAT_HEIGHT - 2)
-        cr.set_source_rgb(0.25, 0.33, 0.32)
-        cr.fill()
-        cr.rectangle(4, 2, MAT_WIDTH - 8, MAT_HEIGHT - 4)
-        cr.set_source_rgb(0.39, 0.54, 0.45)
-        cr.fill()
-        for y in range(3, MAT_HEIGHT - 2, 3):
-            cr.rectangle(0, y, MAT_WIDTH, 1)
-        cr.set_source_rgb(0.66, 0.66, 0.47)
-        cr.fill()
+        self.surface = mat_sprite()
         self.window.connect("draw", self.draw)
         self.window.realize()
         window = self.window.get_window()
@@ -474,20 +493,34 @@ class HomeMat:
         return True
 
     def place(self, x, y):
-        self.window.move(round(x + ANCHOR_X - MAT_WIDTH / 2), round(y + ANCHOR_Y + 2 - MAT_HEIGHT / 2))
+        self.window.move(*mat_position(x, y))
         self.window.show()
 
 
 class Goose:
-    def __init__(self):
-        self.window = overlay_window("OMP Goose", WIDTH, HEIGHT)
+    def __init__(self, display, layer_shell=None):
+        self.wayland = layer_shell is not None
+        seat = display.get_default_seat()
+        self.pointer = seat.get_pointer() if seat else None
+        if self.wayland:
+            self.monitor = display.get_primary_monitor() or display.get_monitor(0)
+            if self.monitor is None:
+                raise SystemExit("В сеансе Wayland не найден монитор.")
+            geometry = self.monitor.get_geometry()
+            self.bounds = Gdk.Rectangle()
+            self.bounds.width, self.bounds.height = geometry.width, geometry.height
+            x, y = (geometry.width - WIDTH) / 2, (geometry.height - HEIGHT) / 2
+        else:
+            x, y = self.pointer_position() or (0, 0)
+            self.monitor = display.get_monitor_at_point(x, y)
+            self.bounds = self.monitor.get_workarea()
+            x, y = x + 24, y + 24
+        self.window = overlay_window("OMP Goose", WIDTH, HEIGHT, layer_shell, self.monitor)
         self.window.add_events(
             Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.BUTTON1_MOTION_MASK
         )
         screen = self.window.get_screen()
-        self.shaped = not screen.get_rgba_visual() or not screen.is_composited()
-        display = self.window.get_display()
-        self.pointer = display.get_default_seat().get_pointer()
+        self.shaped = not self.wayland and (not screen.get_rgba_visual() or not screen.is_composited())
         self.scene = "idle"
         self.pending_scene = None
         self.heading = 0
@@ -517,10 +550,7 @@ class Goose:
         self.transition_prop = None
         self.transition_duration = 0.22
 
-        _, x, y = self.pointer.get_position()
-        self.monitor = display.get_monitor_at_point(x, y)
-        self.bounds = self.monitor.get_workarea()
-        self.x, self.y = self.clamp(x + 24, y + 24)
+        self.x, self.y = self.clamp(x, y)
         self.target = self.x, self.y
         self.gait = Gait(self.x + ANCHOR_X, self.y + ANCHOR_Y)
         self.surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, WIDTH, HEIGHT)
@@ -531,30 +561,70 @@ class Goose:
         self.pose = None
         self.shape_region = None
         self.input_region = None
+        self.drawn_position = self.position()
+        self.ready = False
         self.window.connect("button-press-event", self.drag_start)
         self.window.connect("motion-notify-event", self.drag_move)
         self.window.connect("button-release-event", self.drag_release)
         self.window.connect("grab-broken-event", self.drag_cancel)
         self.window.connect("draw", self.draw)
         self.window.connect("destroy", lambda *_: Gtk.main_quit())
-        self.window.move(round(self.x), round(self.y))
+        if self.wayland:
+            self.window.connect("size-allocate", self.resize_overlay)
+        else:
+            self.window.move(*self.position())
         self.window.realize()
         self.update_pose(self.last, 0)
         self.window.show_all()
         GLib.timeout_add(16, self.tick)
         GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, 0, GLib.IO_IN | GLib.IO_HUP, self.receive)
 
+    def pointer_position(self):
+        if self.pointer is None:
+            return None
+        if self.wayland:
+            window, x, y = self.pointer.get_window_at_position()
+            if window is None or window != self.window.get_window():
+                return None
+        else:
+            _, x, y = self.pointer.get_position()
+        return x, y
+
     def clamp(self, x, y):
         b = self.bounds
         return (min(max(x, b.x), max(b.x, b.x + b.width - WIDTH)),
                 min(max(y, b.y), max(b.y, b.y + b.height - HEIGHT)))
 
+    def position(self):
+        return round(self.x), round(self.y)
+
     def set_position(self, x, y):
-        old_x, old_y = round(self.x), round(self.y)
+        old = self.position()
         self.x, self.y = x, y
-        new_x, new_y = round(x), round(y)
-        if new_x != old_x or new_y != old_y:
-            self.window.move(new_x, new_y)
+        if not self.wayland and self.position() != old:
+            self.window.move(*self.position())
+
+    def resize_overlay(self, _widget, size):
+        if (size.width, size.height) == (self.bounds.width, self.bounds.height):
+            return
+        self.bounds.width, self.bounds.height = size.width, size.height
+        if not self.ready:
+            # GTK can allocate a provisional window before the compositor configures the layer.
+            self.x, self.y = self.clamp((size.width - WIDTH) / 2, (size.height - HEIGHT) / 2)
+            self.target = self.x, self.y
+            self.gait = Gait(self.x + ANCHOR_X, self.y + ANCHOR_Y)
+        else:
+            self.set_position(*self.clamp(self.x, self.y))
+            self.target = self.clamp(*self.target)
+            if self.feed_target is not None:
+                self.feed_target = self.clamp(*self.feed_target)
+            if self.idle_phase == "home":
+                self.start_home(time.monotonic())
+            elif self.idle_phase == "settle":
+                self.target = self.home_target()
+            self.update_mat()
+        if self.input_region is not None:
+            self.redraw_overlay(None)
 
     def update_monitor(self, x, y):
         monitor = self.window.get_display().get_monitor_at_point(x, y)
@@ -570,7 +640,11 @@ class Goose:
     def drag_start(self, _widget, event):
         if event.button != 1 or event.type != Gdk.EventType.BUTTON_PRESS:
             return False
-        self.drag_offset = (event.x, event.y)
+        if self.wayland:
+            x, y = self.position()
+            self.drag_offset = (event.x - x, event.y - y)
+        else:
+            self.drag_offset = (event.x, event.y)
         self.carried_at = time.monotonic()
         self.return_home = False
         self.speed = 0
@@ -582,27 +656,35 @@ class Goose:
     def drag_move(self, _widget, event):
         if self.drag_offset is None:
             return False
-        self.update_monitor(event.x_root, event.y_root)
         dx, dy = self.drag_offset
-        self.set_position(event.x_root - dx, event.y_root - dy)
+        if self.wayland:
+            self.set_position(*self.clamp(event.x - dx, event.y - dy))
+        else:
+            self.update_monitor(event.x_root, event.y_root)
+            self.set_position(event.x_root - dx, event.y_root - dy)
         return True
 
     def drag_release(self, _widget, event):
         if event.button != 1 or self.drag_offset is None:
             return False
-        self.finish_drag(event.x_root, event.y_root)
+        if self.wayland:
+            self.finish_drag(event.x, event.y)
+        else:
+            self.finish_drag(event.x_root, event.y_root)
         return True
 
     def drag_cancel(self, _widget, event):
         if not event.keyboard and self.drag_offset is not None:
-            _, x, y = self.pointer.get_position()
+            dx, dy = self.drag_offset
+            x, y = self.pointer_position() or (self.x + dx, self.y + dy)
             self.finish_drag(x, y)
         return False
 
     def finish_drag(self, x, y):
         dx, dy = self.drag_offset
         self.drag_offset = None
-        self.update_monitor(x, y)
+        if not self.wayland:
+            self.update_monitor(x, y)
         self.set_position(*self.clamp(x - dx, y - dy))
         self.target = self.activity_target() if self.scene in ROAM_SPEED else (self.x, self.y)
         self.gait = Gait(self.x + ANCHOR_X, self.y + ANCHOR_Y)
@@ -624,6 +706,11 @@ class Goose:
         )
 
     def update_mat(self):
+        if self.wayland:
+            if self.home is not None and self.mat is None:
+                self.mat = mat_sprite()
+            self.window.queue_draw()
+            return
         if self.home is None:
             if self.mat and self.mat.window.get_visible():
                 self.window.set_transient_for(None)
@@ -735,8 +822,12 @@ class Goose:
             self.target = self.activity_target()
 
     def face_pointer(self):
-        _, x, y = self.pointer.get_position()
-        self.ask_heading = math.atan2(y - self.y - ANCHOR_Y, x - self.x - ANCHOR_X)
+        position = self.pointer_position()
+        if position is None:
+            self.ask_heading = 0 if math.cos(self.heading) >= 0 else math.pi
+        else:
+            x, y = position
+            self.ask_heading = math.atan2(y - self.y - ANCHOR_Y, x - self.x - ANCHOR_X)
 
     def queue_scene(self, scene, now):
         if scene == self.scene or scene in WAIT_SCENES:
@@ -785,7 +876,12 @@ class Goose:
             if line == b"feed":
                 if self.drag_offset is not None:
                     continue
-                _, x, y = self.pointer.get_position()
+                position = self.pointer_position()
+                if position is None:
+                    self.feed_heading = self.heading
+                    self.start_peck(now)
+                    continue
+                x, y = position
                 dx, dy = x - self.x - ANCHOR_X, y - self.y - ANCHOR_Y
                 self.feed_heading = math.atan2(dy, dx) if dx or dy else self.heading
                 self.feed_target = self.clamp(
@@ -850,9 +946,39 @@ class Goose:
 
     def draw(self, _widget, cr):
         cr.set_operator(cairo.OPERATOR_SOURCE)
-        cr.set_source_surface(self.surface)
+        if self.wayland:
+            cr.set_source_rgba(0, 0, 0, 0)
+            cr.paint()
+            cr.set_operator(cairo.OPERATOR_OVER)
+            if self.home is not None and self.mat is not None:
+                cr.set_source_surface(self.mat, *mat_position(*self.home_target()))
+                cr.paint()
+            cr.set_source_surface(self.surface, *self.position())
+        else:
+            cr.set_source_surface(self.surface)
         cr.paint()
+        if not self.ready:
+            self.ready = True
+            print("ready", flush=True)
         return True
+
+    def redraw_overlay(self, region):
+        x, y = self.position()
+        moved = (x, y) != self.drawn_position
+        if region is not None and (self.input_region is None or not self.input_region.equal(region)):
+            self.input_region = region
+        elif not moved:
+            if region is not None:
+                self.window.queue_draw_area(x, y, WIDTH, HEIGHT)
+            return
+        # The input region follows the sprite. Transparent pixels, the mat and the grass pass clicks through.
+        translated = self.input_region.copy()
+        translated.translate(x, y)
+        self.window.get_window().input_shape_combine_region(translated, 0, 0)
+        if moved:
+            self.window.queue_draw_area(*self.drawn_position, WIDTH, HEIGHT)
+            self.drawn_position = (x, y)
+        self.window.queue_draw_area(x, y, WIDTH, HEIGHT)
 
     def turn(self, heading, dt):
         delta = math.remainder(heading - self.heading, math.tau)
@@ -1088,7 +1214,7 @@ class Goose:
 
         body, prop, grass = self.animate_body(visual, now, dt)
         curious, attention = self.curiosity.update(
-            now, not self.quiet and visual in GLANCE_SCENES, self.pointer,
+            now, not self.quiet and visual in GLANCE_SCENES, self.pointer_position,
             self.x + ANCHOR_X, self.y + ANCHOR_Y, self.heading,
         )
         look += curious
@@ -1113,6 +1239,7 @@ class Goose:
                     round(body.wing + wing, 2), 1 if now >= self.blink_at else round(body.eyes, 2),
                     round(body.gape, 2))
         pose = Pose(self.heading, feet, self.speed / 230, peck, body, prop, carried, grass)
+        region = None
         if pose != self.pose:
             self.pose = pose
             draw_goose(self.cr, self.shadow, pose)
@@ -1123,18 +1250,25 @@ class Goose:
                 self.cr.set_source_surface(sprite, x - sprite.get_width() // 2, ANCHOR_Y + 4 - sprite.get_height())
                 self.cr.set_operator(cairo.OPERATOR_DEST_OVER)
                 self.cr.paint()
-            self.apply_shape(region, grass is not None)
-            self.window.queue_draw()
+            if not self.wayland:
+                self.apply_shape(region, grass is not None)
+                self.window.queue_draw()
+        if self.wayland:
+            self.redraw_overlay(region)
+
+    def start_peck(self, now):
+        self.speed = 0
+        self.fed_at = now
+        self.feed_target = None
+        self.rest_until = now + 1.3
+        self.set_idle("pause", now, 1.5)
 
     def advance(self, now, dt):
         if self.drag_offset is not None:
             return
         if self.feed_target is not None:
             if self.move(self.feed_target, 230, dt):
-                self.fed_at = now
-                self.feed_target = None
-                self.rest_until = now + 1.3
-                self.set_idle("pause", now, 1.5)
+                self.start_peck(now)
             return
         if self.done_at is None and now - self.fed_at >= 2 * PECK_PERIOD and now - self.dropped_at >= SHAKE_SECONDS:
             self.done_at = now
@@ -1163,7 +1297,17 @@ class Goose:
 
 if __name__ == "__main__":
     if not Gtk.init_check()[0]:
-        raise SystemExit("Не удалось открыть сеанс X11.")
-    Goose()
-    print("ready", flush=True)
+        backend = os.environ.get("GDK_BACKEND", "X11 или Wayland")
+        raise SystemExit(f"Не удалось открыть графический сеанс ({backend}).")
+    display = Gdk.Display.get_default()
+    layer_shell = None
+    if display.__gtype__.name == "GdkWaylandDisplay":
+        try:
+            gi.require_version("GtkLayerShell", "0.1")
+            from gi.repository import GtkLayerShell as layer_shell
+        except (ImportError, ValueError):
+            raise SystemExit("Для Wayland нужен GTK Layer Shell (Debian: gir1.2-gtklayershell-0.1).")
+        if not layer_shell.is_supported():
+            raise SystemExit("Композитор Wayland не поддерживает Layer Shell. В терминале: /goose run.")
+    Goose(display, layer_shell)
     Gtk.main()
