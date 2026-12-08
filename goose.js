@@ -261,6 +261,13 @@ function drawGoose(width, height, distance, step, eye, wing, theme, stance, roam
   return rows;
 }
 
+/** @param {{size?: () => {rows: number}, terminal?: {rows: number}}} host */
+function terminalRows(host) {
+  // OMP factories receive either the UI host or the older TUI with a terminal property.
+  return (typeof host.size === "function" ? host.size()?.rows : undefined)
+    ?? host.terminal?.rows ?? process.stdout.rows ?? 24;
+}
+
 /** @param {Context} ctx */
 function runGoose(ctx) {
   return ctx.ui.custom((host, theme, _keys, done) => {
@@ -271,7 +278,7 @@ function runGoose(ctx) {
     }, TICK_MS);
     return {
       render(width) {
-        const { rows } = host.size();
+        const rows = terminalRows(host);
         const fieldHeight = Math.max(1, rows - 1);
         const lines = drawGoose(width, fieldHeight, tick * 2, tick, "o", "-", theme, "walk", true);
         if (rows > 1) {
@@ -585,7 +592,7 @@ export default function goose(pi) {
           const cancelled = scene === "idle" && reaction?.kind === "cancelled";
           const checked = reaction?.kind === "checked";
           const nod = renderedNod = animate && isNodding();
-          const height = host.size().rows < 14 ? 2 : 6;
+          const height = terminalRows(host) < 14 ? 2 : 6;
           const step = idle ? Math.floor(idleTick / 2) : frameIndex;
           const rows = drawGoose(width, height, distance, step,
             cancelled || nod ? "-" : eye, wing, theme, cancelled || nod ? "low" : stance);
